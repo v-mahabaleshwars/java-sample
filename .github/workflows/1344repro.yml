@@ -1,89 +1,98 @@
-name: Java Semeru 502
+name: Semeru 502 repro
 
 on:
+  push:
+    branches: [repro-semeru-502]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  diagnose-semeru-502:
+  # Control: same action commit and inputs as ruby/ruby, against the real API.
+  # setup-java installs the JDK but never runs it, so an x64 runner is enough.
+  live-api:
+    name: Live API (${{ matrix.architecture }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            arch: x64
-          - os: ubuntu-24.04-ppc64le-p10
-            arch: ppc64le
-          - os: ubuntu-24.04-s390x
-            arch: s390x
-    runs-on: ${{ matrix.os }}
+        architecture: [ppc64le, s390x]
     steps:
-      - name: Check Semeru, Temurin, and IBM API HTTP status
+      - name: setup-java v5.2.0
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
+        with:
+          distribution: semeru
+          architecture: ${{ matrix.architecture }}
+          java-version: '17'
+
+  # Repro: api.adoptopenjdk.net points at a local server that always answers
+  # "error code: 502", the response body recorded in the failing jobs.
+  simulated-502:
+    name: Simulated 502
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Answer api.adoptopenjdk.net with a local 502
+        working-directory: ${{ runner.temp }}
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
+            -subj '/CN=api.adoptopenjdk.net' \
+            -addext 'subjectAltName=DNS:api.adoptopenjdk.net' \
+            -keyout key.pem -out cert.pem
+
+          cat > server.js <<'EOF'
+          const fs = require('fs');
+          const https = require('https');
+          const tls = {key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem')};
+          https.createServer(tls, (req, res) => {
+            console.log(new Date().toISOString(), req.method, req.url.split('?')[0]);
+            res.writeHead(502, {'content-type': 'text/plain'});
+            res.end('error code: 502');
+          }).listen(443);
+          EOF
+
+          sudo node server.js >> requests.log 2>&1 &
+          echo '127.0.0.1 api.adoptopenjdk.net' | sudo tee -a /etc/hosts
+          timeout 20 bash -c 'until curl -s -o /dev/null --cacert cert.pem https://api.adoptopenjdk.net/; do sleep 0.5; done'
+          : > requests.log
+
+      - name: setup-java v5.2.0
+        id: v5
+        continue-on-error: true
+        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
         env:
-          ARCH: ${{ matrix.arch }}
-          RUNNER_OS_LABEL: ${{ matrix.os }}
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/cert.pem
+        with:
+          distribution: semeru
+          architecture: ppc64le
+          java-version: '17'
+
+      # grep fails the job if no version lookup reached the fake server.
+      - name: Requests sent by v5.2.0
+        working-directory: ${{ runner.temp }}
         run: |
-          {
-            echo "### API Diagnostics (${RUNNER_OS_LABEL} / ${ARCH})"
-            echo ""
-            echo "| Endpoint | HTTP Status | Server / Proxy Headers |"
-            echo "| :--- | :--- | :--- |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          for name_url in \
-            "adoptopenjdk-semeru|https://api.adoptopenjdk.net/v3/assets/version/%5B1.0,100.0%5D?os=linux&architecture=${ARCH}&image_type=jdk&release_type=ga&vendor=ibm&heap_size=normal&jvm_impl=openj9&page_size=20&page=0" \
-            "adoptium-temurin|https://api.adoptium.net/v3/assets/version/%5B1.0,100.0%5D?os=linux&architecture=${ARCH}&image_type=jdk&release_type=ga&jvm_impl=hotspot&page_size=20&page=0" \
-            "ibm-semeru-direct|https://ibm.com/semeru-runtimes/api/v3/assets/version/%5B1.0,100.0%5D?os=linux&architecture=${ARCH}&image_type=jdk&release_type=ga&vendor=ibm&heap_size=normal&jvm_impl=openj9&page_size=20&page=0"
-          do
-            name="${name_url%%|*}"
-            url="${name_url#*|}"
-            hdr_file="/tmp/${name}.headers"
-            status=$(curl -sS -L --max-time 30 -D "$hdr_file" -o /dev/null -w '%{http_code}' "$url" || echo "curl-error")
-            meta=$(grep -iE '^(server|cf-ray|via|location):' "$hdr_file" | tr -d '\r' | paste -sd '; ' - || true)
-            echo "=== ${name} (${ARCH}) -> HTTP ${status} ==="
-            cat "$hdr_file"
-            echo "| \`${name}\` | \`${status}\` | \`${meta:-none}\` |" >> "$GITHUB_STEP_SUMMARY"
-          done
-      - name: Repro - setup-java v5.2.0 (semeru)
-        id: semeru_v5
-        continue-on-error: true
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
-        with:
-          distribution: 'semeru'
-          architecture: ${{ matrix.arch }}
-          java-version: '17'
-          check-latest: true
+          cat requests.log
+          grep -c 'assets/version' requests.log
+          : > requests.log
 
-      - name: Test - setup-java v6 (semeru)
-        id: semeru_v6
+      - name: setup-java v6.3.0
+        id: v6
         continue-on-error: true
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        env:
+          NODE_EXTRA_CA_CERTS: ${{ runner.temp }}/cert.pem
         with:
-          distribution: 'semeru'
-          architecture: ${{ matrix.arch }}
+          distribution: semeru
+          architecture: ppc64le
           java-version: '17'
-          check-latest: true
 
-      - name: Test - setup-java v5.2.0 (temurin)
-        id: temurin_v5
-        continue-on-error: true
-        uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
-        with:
-          distribution: 'temurin'
-          architecture: ${{ matrix.arch }}
-          java-version: '17'
-          check-latest: true
-
-      - name: Verify Java binary and write step summary
-        if: always()
+      - name: Requests sent by v6.3.0
+        working-directory: ${{ runner.temp }}
         run: |
-          {
-            echo ""
-            echo "| setup-java Step | Outcome | Resolved Version |"
-            echo "| :--- | :--- | :--- |"
-            echo "| \`v5.2.0 + semeru\` | \`${{ steps.semeru_v5.outcome }}\` | \`${{ steps.semeru_v5.outputs.version }}\` |"
-            echo "| \`v6 + semeru\` | \`${{ steps.semeru_v6.outcome }}\` | \`${{ steps.semeru_v6.outputs.version }}\` |"
-            echo "| \`v5.2.0 + temurin\` | \`${{ steps.temurin_v5.outcome }}\` | \`${{ steps.temurin_v5.outputs.version }}\` |"
-          } >> "$GITHUB_STEP_SUMMARY"
-          java -version || true
+          cat requests.log
+          grep -c 'assets/version' requests.log
+
+      - name: Fail unless both versions hit the 502
+        if: steps.v5.outcome != 'failure' || steps.v6.outcome != 'failure'
+        run: exit 1
